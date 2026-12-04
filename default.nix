@@ -11,7 +11,7 @@
   ) { },
 }:
 
-pkgs.buildGoModule rec {
+pkgs.buildGo127Module rec {
   pname = "kubetail";
   version = "0.17.0";
 
