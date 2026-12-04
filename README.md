@@ -68,7 +68,7 @@ This project will be mounted in the `/kubetail-nix` directory where you can run 
 
 ## Releases
 
-`.github/workflows/release.yml` checks hourly for a newer [kubetail](https://github.com/kubetail-org/kubetail) CLI final. It renders `default.nix` from `.github/ci-config/default.nix.tmpl` and the release's vendored source, builds it, and pushes it to `main` as the `kubetail-nix-release` app. Dispatch it to release a version by hand. `nix run` and `nix profile add` build `main`.
+`.github/workflows/release.yml` checks hourly for a newer [kubetail](https://github.com/kubetail-org/kubetail) CLI final. It renders `default.nix` from `.github/ci-config/default.nix.tmpl` and the release's vendored source, builds it, and pushes it to `main` as the `kubetail-nix-release` app, tagged `<version>-<n>` with a GitHub release. Dispatch it to release a version by hand. `nix run` and `nix profile add` build `main`.
 
 ## Contributing
 

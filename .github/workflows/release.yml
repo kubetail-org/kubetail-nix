@@ -5,9 +5,10 @@ name: release
 # releases the version it names, or republishes the current one. Nothing but a
 # version comes from outside this repo: the template is this repo's, and the
 # archive is checked against the release's SHA256SUMS. So main takes the push
-# from kubetail-nix-release, which bypasses its pull request rule. A version
-# that is not a published final, is older than default.nix's, or whose package
-# does not build, stops the run before the push.
+# from kubetail-nix-release, which bypasses its pull request rule, and the
+# release is tagged <version>-<n> and published on GitHub. A version that is
+# not a published final, is older than default.nix's, or whose package does
+# not build, stops the run before the push.
 #
 # GitHub pauses a scheduled workflow after 60 days without activity in the
 # repo. kubetail-org/kubetail's check-channels-cli.yml fails when this flake
@@ -169,6 +170,7 @@ jobs:
           passphrase: ${{ secrets.KUBETAIL_BOT_PGP_PASSWORD }}
 
       - name: Push to main
+        id: push
         if: ${{ inputs.dry_run != true }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -193,3 +195,20 @@ jobs:
           # the remote's URL.
           gh auth setup-git
           git push origin HEAD:main
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      # <version>-1 for a version's first release, then -2 and on for each
+      # republish with a fixed template.
+      - name: Tag and publish the release
+        if: ${{ steps.push.outputs.pushed == 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          last=$(git ls-remote --tags origin "refs/tags/$VERSION-*" \
+            | sed -n "s|.*refs/tags/$VERSION-\([0-9][0-9]*\)$|\1|p" | sort -n | tail -n 1)
+          tag="$VERSION-$(( ${last:-0} + 1 ))"
+
+          git tag -s "$tag" -m "release: $tag"
+          git push origin "refs/tags/$tag"
+          gh release create "$tag" --verify-tag --latest \
+            --title "$tag" --notes "Release: \`kubetail\` $VERSION"
