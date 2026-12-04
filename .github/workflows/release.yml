@@ -1,8 +1,14 @@
 name: release
 
+# Sets default.nix to a kubetail CLI final and pushes it to main.
+# kubetail-org/kubetail's publish-cli-nix.yml dispatches it with the version
+# alone: everything else comes from this repo's template and the release's
+# own assets, so main takes the push with no review. A version that is not a
+# published final newer than the current one, or a package that does not
+# build, stops the run before the push.
+
 permissions:
-  contents: write
-  deployments: write
+  contents: read
 
 on:
   workflow_dispatch:
@@ -17,106 +23,117 @@ on:
         type: boolean
         default: true
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  update-repo:
-    name: Update kubetail-nix repo with new version
+  release:
+    name: Release
+    # Holds the deploy key that bypasses main's pull request rule, and runs
+    # from main alone.
     environment: production
     runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+      DRY_RUN: ${{ inputs.dry_run }}
     steps:
-      - name: Config
-        id: config
+      - name: Check the version
         run: |
-          echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
-          echo "dry_run=${{ github.event.inputs.dry_run }}" >> $GITHUB_OUTPUT
-          echo "tag_name=${{ github.event.inputs.version }}-1" >> $GITHUB_OUTPUT
-
-      - name: Download SHA256SUMS
-        id: release-info
-        uses: robinraju/release-downloader@v1.12
-        with:
-          repository: kubetail-org/kubetail
-          tag: ${{ format('cli/v{0}', steps.config.outputs.version) }}
-          fileName: "SHA256SUMS"
-          out-file-path: "downloads"
-
-      - name: Extract shasum
-        id: meta
-        working-directory: ./downloads
-        run: |
-          set -euo pipefail
-
-          SHA256=$( tr -d '\r' < './SHA256SUMS' | awk '$2 == "kubetail-${{ steps.config.outputs.version }}-vendored.tar.gz" {print $1}' )
-
-          # Convert hex digest to SRI base64 required by Nix hash attribute.
-          SHA256_SRI=$(printf '%s' "$SHA256" | xxd -r -p | base64 | tr -d '\n')
-
-          echo "sha256=$SHA256_SRI" >> $GITHUB_OUTPUT
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Not a final version: $VERSION" >&2
+            exit 1
+          fi
+          release=$(gh release view "cli/v$VERSION" --repo kubetail-org/kubetail \
+            --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')
+          if [ "$release" != "false false" ]; then
+            echo "cli/v$VERSION is not a published final" >&2
+            exit 1
+          fi
 
       - name: Checkout repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: |
-            .github/ci-config/default.nix.tmpl
-            default.nix
-          sparse-checkout-cone-mode: false
+          ssh-key: ${{ secrets.KUBETAIL_NIX_DEPLOY_KEY }}
 
-      - name: Execute templates
-        env:
-          VERSION: ${{ steps.config.outputs.version }}
-          SHA256: ${{ steps.meta.outputs.sha256 }}
+      # The same version again goes through, to republish with a fixed template.
+      - name: Refuse a downgrade
         run: |
-          set -euo pipefail
+          current=$(sed -n 's/^  version = "\(.*\)";$/\1/p' default.nix)
+          oldest=$(printf '%s\n' "$current" "$VERSION" | sort -V | head -n 1)
+          if [ "$oldest" != "$current" ]; then
+            echo "$VERSION is older than the current $current" >&2
+            exit 1
+          fi
 
-          envsubst '${VERSION} ${SHA256}' \
+      - name: Download vendored source
+        run: |
+          archive="kubetail-$VERSION-vendored.tar.gz"
+          gh release download "cli/v$VERSION" --repo kubetail-org/kubetail \
+            --pattern "$archive" --pattern SHA256SUMS --dir "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          tr -d '\r' < SHA256SUMS | awk -v name="$archive" '$2 == name' | sha256sum --check --strict
+
+      - name: Render default.nix
+        run: |
+          archive="$RUNNER_TEMP/release/kubetail-$VERSION-vendored.tar.gz"
+          files=$(tar tzf "$archive")
+          # The CLI moved from modules/cli to cli; its Go module path follows.
+          if grep -qx "kubetail-$VERSION/cli/go.mod" <<< "$files"; then
+            MOD_ROOT=cli
+          elif grep -qx "kubetail-$VERSION/modules/cli/go.mod" <<< "$files"; then
+            MOD_ROOT=modules/cli
+          else
+            echo "No CLI module in $archive" >&2
+            exit 1
+          fi
+          HASH="sha256-$(openssl dgst -sha256 -binary "$archive" | base64)"
+          if [[ ! "$HASH" =~ ^sha256-[A-Za-z0-9+/]{43}=$ ]]; then
+            echo "Cannot hash $archive" >&2
+            exit 1
+          fi
+          export MOD_ROOT HASH
+
+          # shellcheck disable=SC2016 # envsubst's list of variables to replace
+          envsubst '${VERSION} ${HASH} ${MOD_ROOT}' \
             < .github/ci-config/default.nix.tmpl \
             > default.nix
+          git diff
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - name: Build the package
+        run: |
+          nix build -L .#default
+          ./result/bin/kubetail --version | grep -F "$VERSION"
 
       - name: Configure gpg
-        uses: crazy-max/ghaction-import-gpg@v6.3.0
+        if: ${{ inputs.dry_run != true }}
+        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
         with:
           gpg_private_key: ${{ secrets.KUBETAIL_BOT_PGP_SIGNING_KEY }}
           passphrase: ${{ secrets.KUBETAIL_BOT_PGP_PASSWORD }}
 
-      - name: Configure git
+      - name: Push to main
+        if: ${{ inputs.dry_run != true }}
+        env:
+          BOT_NAME: ${{ vars.KUBETAIL_BOT_NAME }}
+          BOT_EMAIL: ${{ vars.KUBETAIL_BOT_EMAIL }}
+          BOT_FINGERPRINT: ${{ vars.KUBETAIL_BOT_PGP_FINGERPRINT }}
         run: |
-          git config gpg.program gpg
-          git config commit.gpgsign true
-
-          git config user.name "${{ vars.KUBETAIL_BOT_NAME }}"
-          git config user.email "${{ vars.KUBETAIL_BOT_EMAIL }}"
-          git config user.signingkey "${{ vars.KUBETAIL_BOT_PGP_FINGERPRINT }}"
-
-      - name: Debug
-        if: ${{ steps.config.outputs.dry_run == 'true' }}
-        run: |
-          cat default.nix
-
-      - name: Merge into main and tag commit
-        if: ${{ steps.config.outputs.dry_run != 'true' }}
-        run: |
-          # Stage changes
           git add default.nix
-
-          # Check if there are changes to commit
           if git diff --staged --quiet; then
-            echo "No changes to commit"
+            echo "default.nix is already $VERSION"
             exit 0
           fi
 
-          # Commit and push
-          git commit -a -s -m "release: ${{ steps.config.outputs.tag_name }}"
-          git push origin
+          git config gpg.program gpg
+          git config commit.gpgsign true
+          git config user.name "$BOT_NAME"
+          git config user.email "$BOT_EMAIL"
+          git config user.signingkey "$BOT_FINGERPRINT"
 
-          # Tag and push
-          git tag -s "${{ steps.config.outputs.tag_name }}" -m "release: ${{ steps.config.outputs.tag_name }}"
-          git push origin --tags
-
-      - name: Create GitHub release
-        if: ${{ steps.config.outputs.dry_run != 'true' }}
-        uses: softprops/action-gh-release@v2.4.1
-        with:
-          draft: false
-          name: "${{ steps.config.outputs.tag_name }}"
-          body: "Release: `kubetail` ${{ steps.config.outputs.version }}"
-          tag_name: "${{ steps.config.outputs.tag_name }}"
-          make_latest: true
+          git commit -s -m "release: $VERSION"
+          git push origin HEAD:main

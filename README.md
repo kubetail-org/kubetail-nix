@@ -66,6 +66,10 @@ docker run --rm -it -v "$PWD":/kubetail-nix nixos/nix bash
 
 This project will be mounted in the `/kubetail-nix` directory where you can run `nix-build .`, etc.
 
+## Releases
+
+On each CLI final, the [kubetail repo](https://github.com/kubetail-org/kubetail) dispatches `.github/workflows/release.yml` with the version. The workflow renders `default.nix` from `.github/ci-config/default.nix.tmpl` and the release's vendored source, builds it, and pushes it to `main`. `nix run` and `nix profile add` build `main`.
+
 ## Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
