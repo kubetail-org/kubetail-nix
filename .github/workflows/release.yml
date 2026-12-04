@@ -121,28 +121,8 @@ jobs:
 
       - name: Render default.nix
         run: |
-          archive="$RUNNER_TEMP/release/kubetail-$VERSION-vendored.tar.gz"
-          files=$(tar tzf "$archive")
-          # The CLI moved from modules/cli to cli; its Go module path follows.
-          if grep -qx "kubetail-$VERSION/cli/go.mod" <<< "$files"; then
-            MOD_ROOT=cli
-          elif grep -qx "kubetail-$VERSION/modules/cli/go.mod" <<< "$files"; then
-            MOD_ROOT=modules/cli
-          else
-            echo "No CLI module in $archive" >&2
-            exit 1
-          fi
-          HASH="sha256-$(openssl dgst -sha256 -binary "$archive" | base64)"
-          if [[ ! "$HASH" =~ ^sha256-[A-Za-z0-9+/]{43}=$ ]]; then
-            echo "Cannot hash $archive" >&2
-            exit 1
-          fi
-          export MOD_ROOT HASH
-
-          # shellcheck disable=SC2016 # envsubst's list of variables to replace
-          envsubst '${VERSION} ${HASH} ${MOD_ROOT}' \
-            < .github/ci-config/default.nix.tmpl \
-            > default.nix
+          scripts/render-default-nix.sh "$VERSION" \
+            "$RUNNER_TEMP/release/kubetail-$VERSION-vendored.tar.gz" > default.nix
           git diff
 
       - name: Install Nix
