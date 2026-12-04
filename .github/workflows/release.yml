@@ -1,16 +1,24 @@
 name: release
 
-# Sets default.nix to a kubetail CLI final and pushes it to main.
-# kubetail-org/kubetail's publish-cli-nix.yml dispatches it with the version
-# alone: everything else comes from this repo's template and the release's
-# own assets, so main takes the push with no review. A version that is not a
-# published final newer than the current one, or a package that does not
-# build, stops the run before the push.
+# Sets default.nix to a kubetail CLI final and pushes it to main. Hourly, it
+# releases the latest final when that is newer than default.nix's; a dispatch
+# releases the version it names, or republishes the current one. Nothing but a
+# version comes from outside this repo: the template is this repo's, and the
+# archive is checked against the release's SHA256SUMS. So main takes the push
+# from kubetail-nix-release, which bypasses its pull request rule. A version
+# that is not a published final, is older than default.nix's, or whose package
+# does not build, stops the run before the push.
+#
+# GitHub pauses a scheduled workflow after 60 days without activity in the
+# repo. kubetail-org/kubetail's check-channels-cli.yml fails when this flake
+# trails the latest CLI final, so a paused schedule shows there.
 
 permissions:
   contents: read
 
 on:
+  schedule:
+    - cron: "17 * * * *" # hourly
   workflow_dispatch:
     inputs:
       version:
@@ -28,44 +36,79 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: default.nix
+          sparse-checkout-cone-mode: false
+
+      - name: Pick the version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          current=$(sed -n 's/^  version = "\(.*\)";$/\1/p' default.nix)
+          if [ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+          else
+            version=$(gh release list --repo kubetail-org/kubetail \
+                --exclude-drafts --exclude-pre-releases --limit 200 \
+                --json tagName --jq '.[].tagName | select(startswith("cli/v")) | ltrimstr("cli/v")' \
+              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+            if [ "$version" == "$current" ]; then
+              echo "default.nix is already the latest final, $current"
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Not a final version: $version" >&2
+            exit 1
+          fi
+          release=$(gh release view "cli/v$version" --repo kubetail-org/kubetail \
+            --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')
+          if [ "$release" != "false false" ]; then
+            echo "cli/v$version is not a published final" >&2
+            exit 1
+          fi
+          # The current version again goes through, to republish with a fixed template.
+          oldest=$(printf '%s\n' "$current" "$version" | sort -V | head -n 1)
+          if [ "$oldest" != "$current" ]; then
+            echo "$version is older than the current $current" >&2
+            exit 1
+          fi
+
+          {
+            echo "version=$version"
+            echo "release=true"
+          } >> "$GITHUB_OUTPUT"
+
   release:
     name: Release
-    # Holds the deploy key that bypasses main's pull request rule, and runs
-    # from main alone.
+    needs: plan
+    if: ${{ needs.plan.outputs.release == 'true' }}
+    # Holds kubetail-nix-release's key, and runs from main alone.
     environment: production
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
-      VERSION: ${{ inputs.version }}
-      DRY_RUN: ${{ inputs.dry_run }}
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
-      - name: Check the version
-        run: |
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Not a final version: $VERSION" >&2
-            exit 1
-          fi
-          release=$(gh release view "cli/v$VERSION" --repo kubetail-org/kubetail \
-            --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')
-          if [ "$release" != "false false" ]; then
-            echo "cli/v$VERSION is not a published final" >&2
-            exit 1
-          fi
-
       - name: Checkout repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ssh-key: ${{ secrets.KUBETAIL_NIX_DEPLOY_KEY }}
-
-      # The same version again goes through, to republish with a fixed template.
-      - name: Refuse a downgrade
-        run: |
-          current=$(sed -n 's/^  version = "\(.*\)";$/\1/p' default.nix)
-          oldest=$(printf '%s\n' "$current" "$VERSION" | sort -V | head -n 1)
-          if [ "$oldest" != "$current" ]; then
-            echo "$VERSION is older than the current $current" >&2
-            exit 1
-          fi
+          persist-credentials: false
 
       - name: Download vendored source
         run: |
@@ -109,6 +152,15 @@ jobs:
           nix build -L .#default
           ./result/bin/kubetail --version | grep -F "$VERSION"
 
+      - name: Get kubetail-nix-release token
+        if: ${{ inputs.dry_run != true }}
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.KUBETAIL_NIX_RELEASE_APP_ID }}
+          private-key: ${{ secrets.KUBETAIL_NIX_RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
       - name: Configure gpg
         if: ${{ inputs.dry_run != true }}
         uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
@@ -119,6 +171,7 @@ jobs:
       - name: Push to main
         if: ${{ inputs.dry_run != true }}
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BOT_NAME: ${{ vars.KUBETAIL_BOT_NAME }}
           BOT_EMAIL: ${{ vars.KUBETAIL_BOT_EMAIL }}
           BOT_FINGERPRINT: ${{ vars.KUBETAIL_BOT_PGP_FINGERPRINT }}
@@ -136,4 +189,7 @@ jobs:
           git config user.signingkey "$BOT_FINGERPRINT"
 
           git commit -s -m "release: $VERSION"
+          # The app token reaches git through gh's credential helper, never
+          # the remote's URL.
+          gh auth setup-git
           git push origin HEAD:main
