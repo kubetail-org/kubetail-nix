@@ -146,8 +146,9 @@ jobs:
         if: ${{ inputs.dry_run != true }}
         uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
         with:
-          gpg_private_key: ${{ secrets.KUBETAIL_BOT_PGP_SIGNING_KEY }}
-          passphrase: ${{ secrets.KUBETAIL_BOT_PGP_PASSWORD }}
+          gpg_private_key: ${{ secrets.KUBETAIL_BOT_GPG_SIGNING_KEY }}
+          passphrase: ${{ secrets.KUBETAIL_BOT_GPG_PASSWORD }}
+          fingerprint: ${{ vars.KUBETAIL_BOT_GPG_SIGNING_KEY_FINGERPRINT }}
 
       - name: Push to main
         id: push
@@ -156,7 +157,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BOT_NAME: ${{ vars.KUBETAIL_BOT_NAME }}
           BOT_EMAIL: ${{ vars.KUBETAIL_BOT_EMAIL }}
-          BOT_FINGERPRINT: ${{ vars.KUBETAIL_BOT_PGP_FINGERPRINT }}
+          BOT_FINGERPRINT: ${{ vars.KUBETAIL_BOT_GPG_SIGNING_KEY_FINGERPRINT }}
         run: |
           git add default.nix
           if git diff --staged --quiet; then
