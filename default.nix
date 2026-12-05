@@ -13,18 +13,18 @@
 
 pkgs.buildGo127Module rec {
   pname = "kubetail";
-  version = "0.17.0";
+  version = "0.18.3";
 
   src = pkgs.fetchurl {
     url = "https://github.com/kubetail-org/kubetail/releases/download/cli%2Fv${version}/kubetail-${version}-vendored.tar.gz";
-    hash = "sha256-nk4dvHoT3b1xvANHPFcqEORkootePtijFj7t0YgDcxI=";
+    hash = "sha256-qIVv2UVxwLKs509i0+3HaPQ2YKWnMt8tz+8HgsyRp0c=";
   };
 
   nativeBuildInputs = with pkgs; [
     installShellFiles
   ];
 
-  modRoot = "modules/cli";
+  modRoot = "cli";
   subPackages = [ "." ];
 
   # Source is already vendored so we can ignore the vendor hash
@@ -37,7 +37,7 @@ pkgs.buildGo127Module rec {
   ldflags = [
     "-s"
     "-w"
-    "-X github.com/kubetail-org/kubetail/modules/cli/cmd.version=${version}"
+    "-X github.com/kubetail-org/kubetail/cli/cmd.version=${version}"
   ];
 
   doCheck = false;
